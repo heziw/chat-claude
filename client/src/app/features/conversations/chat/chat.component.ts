@@ -3,8 +3,9 @@ import { FormsModule } from '@angular/forms';
 import { NgTemplateOutlet } from '@angular/common';
 import { ActivatedRoute } from '@angular/router';
 import { ConversationsService } from '../../../core/services/conversations.service';
+import { RepositoriesService } from '../../../core/services/repositories.service';
 import { ChatHistoryTurn, ChatService, ThinkingLevel } from '../../../core/services/chat.service';
-import { Conversation, IndexStatus, Message, ReasoningInfo, UploadingFile } from '../../../core/models';
+import { Citation, Conversation, IndexStatus, Message, ReasoningInfo, Repository, UploadingFile } from '../../../core/models';
 
 @Component({
     selector: 'app-chat',
@@ -36,6 +37,20 @@ export class ChatComponent implements OnInit, OnDestroy {
   readonly isSettingsOpen = signal(false);
   readonly systemPromptDraft = signal('');
   readonly isSavingSystemPrompt = signal(false);
+
+  // ---- Linked knowledge repositories (M3) ----
+  readonly isRepoPanelOpen = signal(false);
+  readonly linkedRepositories = signal<Repository[]>([]);
+  readonly allAccessibleRepositories = signal<Repository[]>([]);
+  readonly repoToLink = signal('');
+  readonly isLinkingRepo = signal(false);
+  readonly repoError = signal<string | null>(null);
+  /** Accessible repositories not already linked -- what the "link" <select>
+   *  should actually offer. */
+  readonly linkableRepositories = computed(() => {
+    const linkedIds = new Set(this.linkedRepositories().map((r) => r.id));
+    return this.allAccessibleRepositories().filter((r) => !linkedIds.has(r.id));
+  });
 
   // ---- Image attachments (general-chat multimodal input) ----
   readonly attachedImages = signal<{ dataUrl: string; name: string }[]>([]);
@@ -72,6 +87,8 @@ export class ChatComponent implements OnInit, OnDestroy {
 
   /** Key = `${messageId}:${citationIndex}` of the currently expanded citation snippet. */
   readonly expandedCitationKey = signal<string | null>(null);
+  /** M8 "view original document" -- set when opening a citation's source fails. */
+  readonly sourceViewError = signal<string | null>(null);
   /** Message id of the currently expanded "הצג חשיבה" reasoning panel, if any
    *  (only one open at a time, same pattern as expandedCitationKey). */
   readonly expandedReasoningId = signal<string | null>(null);
@@ -92,6 +109,7 @@ export class ChatComponent implements OnInit, OnDestroy {
   constructor(
     private readonly route: ActivatedRoute,
     private readonly conversationsService: ConversationsService,
+    private readonly repositoriesService: RepositoriesService,
     readonly chatService: ChatService
   ) {}
 
@@ -130,8 +148,13 @@ export class ChatComponent implements OnInit, OnDestroy {
     this.loadError.set(null);
     this.uploadingFiles.set([]);
     this.expandedCitationKey.set(null);
+    this.sourceViewError.set(null);
     this.isSettingsOpen.set(false);
     this.systemPromptDraft.set('');
+    this.isRepoPanelOpen.set(false);
+    this.linkedRepositories.set([]);
+    this.repoToLink.set('');
+    this.repoError.set(null);
     this.attachedImages.set([]);
     this.imageAttachError.set(null);
     this.clearAllPolling();
@@ -227,6 +250,34 @@ export class ChatComponent implements OnInit, OnDestroy {
     this.expandedCitationKey.update((current) => (current === key ? null : key));
   }
 
+  /** M8 "view original document": fetch the file as a Blob (the auth
+   *  interceptor attaches the Authorization header -- a plain <a href>
+   *  can't carry that, and a token-in-query-param would leak into browser
+   *  history/server logs), open it in a new tab, jump to the cited page
+   *  for PDFs via the #page=N fragment, then revoke the blob URL once the
+   *  new tab has had time to actually load it. Branches on repository_id
+   *  to pick the matching gateway download endpoint. No-op if this
+   *  citation has no file_id (nothing to open). */
+  viewSource(citation: Citation): void {
+    const conversationId = this.conversationId();
+    if (!citation.file_id || !conversationId) return;
+
+    const download$ = citation.repository_id
+      ? this.repositoriesService.downloadFile(citation.repository_id, citation.file_id)
+      : this.conversationsService.downloadFile(conversationId, citation.file_id);
+
+    download$.subscribe({
+      next: (blob) => {
+        const url = URL.createObjectURL(blob);
+        window.open(citation.page ? `${url}#page=${citation.page}` : url, '_blank');
+        setTimeout(() => URL.revokeObjectURL(url), 60_000);
+      },
+      error: () => {
+        this.sourceViewError.set('לא ניתן לפתוח את המסמך המקורי');
+      }
+    });
+  }
+
   // ---- Reasoning panel --------------------------------------------------
 
   toggleReasoning(messageId: string): void {
@@ -276,6 +327,58 @@ export class ChatComponent implements OnInit, OnDestroy {
       error: () => {
         this.isSavingSystemPrompt.set(false);
       }
+    });
+  }
+
+  // ---- Linked knowledge repositories (M3) -------------------------------
+
+  toggleRepoPanel(): void {
+    const opening = !this.isRepoPanelOpen();
+    this.isRepoPanelOpen.set(opening);
+    if (opening) {
+      this.repoError.set(null);
+      this.loadLinkedRepositories();
+      this.repositoriesService.list().subscribe({
+        next: (repos) => this.allAccessibleRepositories.set(repos),
+        error: () => this.repoError.set('טעינת רשימת המאגרים נכשלה')
+      });
+    }
+  }
+
+  private loadLinkedRepositories(): void {
+    const conversationId = this.conversationId();
+    if (!conversationId) return;
+    this.repositoriesService.listForConversation(conversationId).subscribe({
+      next: (repos) => this.linkedRepositories.set(repos),
+      error: () => this.repoError.set('טעינת המאגרים המקושרים נכשלה')
+    });
+  }
+
+  linkRepository(): void {
+    const conversationId = this.conversationId();
+    const repositoryId = this.repoToLink();
+    if (!conversationId || !repositoryId || this.isLinkingRepo()) return;
+
+    this.isLinkingRepo.set(true);
+    this.repositoriesService.linkToConversation(conversationId, repositoryId).subscribe({
+      next: () => {
+        this.isLinkingRepo.set(false);
+        this.repoToLink.set('');
+        this.loadLinkedRepositories();
+      },
+      error: () => {
+        this.isLinkingRepo.set(false);
+        this.repoError.set('קישור המאגר נכשל');
+      }
+    });
+  }
+
+  unlinkRepository(repositoryId: string): void {
+    const conversationId = this.conversationId();
+    if (!conversationId) return;
+    this.repositoriesService.unlinkFromConversation(conversationId, repositoryId).subscribe({
+      next: () => this.loadLinkedRepositories(),
+      error: () => this.repoError.set('ביטול הקישור נכשל')
     });
   }
 

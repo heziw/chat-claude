@@ -5,10 +5,12 @@ import {
   ParseUUIDPipe,
   Post,
   Query,
+  Res,
   UploadedFile,
   UseGuards,
   UseInterceptors,
 } from '@nestjs/common';
+import { Response } from 'express';
 import { FileInterceptor } from '@nestjs/platform-express';
 import { CurrentUser } from '../auth/current-user.decorator';
 import { JwtAuthGuard } from '../auth/jwt-auth.guard';
@@ -47,5 +49,22 @@ export class FilesController {
   ): Promise<IngestStatusResponse> {
     await this.conversationsService.getOwned(conversationId, user.sub);
     return this.filesService.getStatus(fileId, taskId);
+  }
+
+  /** M8 "view original document": streams the original file back
+   * inline (not force-downloaded) so the client can open it in a new tab.
+   * Ownership-checked like every other endpoint on this controller. */
+  @Get(':fileId/download')
+  async download(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('id', new ParseUUIDPipe()) conversationId: string,
+    @Param('fileId') fileId: string,
+    @Res({ passthrough: false }) res: Response,
+  ): Promise<void> {
+    await this.conversationsService.getOwned(conversationId, user.sub);
+    const { stream, contentType, contentDisposition } = await this.filesService.downloadFile(fileId);
+    res.setHeader('Content-Type', contentType);
+    if (contentDisposition) res.setHeader('Content-Disposition', contentDisposition);
+    stream.pipe(res);
   }
 }

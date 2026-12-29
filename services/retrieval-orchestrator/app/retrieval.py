@@ -34,7 +34,9 @@ from typing import Any
 
 import httpx
 
+from app import db
 from app.config import settings
+from app.filters import build_file_id_expr
 
 logger = logging.getLogger(__name__)
 
@@ -101,13 +103,16 @@ def classify_query(question: str, structured_file_count: int = 0, embedding_file
     2. "multi" -- comparison keywords present ("השווה"/"compare"/"בין...ל"/...)
        AND there's more than one embedding-based (pdf/docx/image) file to
        compare across.
-    3. "structured" -- there's exactly one ready xlsx/csv/json file in the
-       conversation. Per the project plan this conversation has, by
-       construction, only one thing a structured question could be about,
-       so this fires even without explicit aggregation keywords ("a
-       reasonable default") -- the keyword list is used in mock mode to
-       pick a better sub-score when deciding between routes via the LLM,
-       but isn't a hard requirement here.
+    3. "structured" -- there's at least one ready xlsx/csv/json file among
+       the conversation's own files and its linked repositories' files
+       (CONTRACTS.md "Knowledge repositories" / M5 -- a repository can hold
+       many structured files, so "exactly one" no longer holds once
+       repositories are involved). This fires even without explicit
+       aggregation keywords ("a reasonable default") -- the keyword list is
+       used in mock mode to pick a better sub-score when deciding between
+       routes via the LLM, but isn't a hard requirement here.
+       app/main.py:_select_structured_target does the real narrowing among
+       candidates when there's more than one.
     4. "factual" -- default (the original, already-working path). Only
        reachable once rule 0 has ruled out "no files at all", so an empty
        retrieval result here means "files exist but none matched/indexed
@@ -131,7 +136,7 @@ def classify_query(question: str, structured_file_count: int = 0, embedding_file
 
     # Hard constraints: don't route to a path that has no data to serve it,
     # regardless of what the LLM/heuristic guessed.
-    if intent == "structured" and structured_file_count != 1:
+    if intent == "structured" and structured_file_count == 0:
         intent = _heuristic_classify(
             question, structured_file_count=0, embedding_file_count=embedding_file_count
         )
@@ -150,7 +155,7 @@ def _heuristic_classify(question: str, structured_file_count: int, embedding_fil
     if embedding_file_count > 1 and any(kw in q for kw in _MULTI_KEYWORDS):
         return "multi"
 
-    if structured_file_count == 1:
+    if structured_file_count >= 1:
         return "structured"
 
     return "factual"
@@ -267,6 +272,13 @@ def _partition_name(conversation_id: str) -> str:
     return f"conv_{conversation_id.replace('-', '')}"
 
 
+def _repository_partition_name(repository_id: str) -> str:
+    """Milvus partition name = repo_<repository_id without dashes> (CONTRACTS.md
+    "Knowledge repositories" section) -- mirrors ingestion-service's
+    partition_name_for_repository()."""
+    return f"repo_{repository_id.replace('-', '')}"
+
+
 def embed_query(text: str) -> list[float]:
     """Embed a query string into a dense vector of dim settings.EMBED_DIM.
 
@@ -328,13 +340,23 @@ def _ensure_milvus_connected() -> None:
     _milvus_connected = True
 
 
-def _get_loaded_partition_collection(conversation_id: str) -> tuple[Any, str] | None:
+def _get_loaded_collection_and_partitions(
+    conversation_id: str, repository_ids: list[str] | None = None
+) -> tuple[Any, list[str]] | None:
     """Shared setup for both _search_dense and _fetch_all_chunks_in_partition:
-    connect, verify the collection+partition exist, and load the collection.
-    Returns (collection, partition_name), or None if there's legitimately no
-    data yet (collection/partition missing) -- never raises for that case.
+    connect, build the list of partitions to search (the conversation's own
+    partition, plus one per linked repository -- see CONTRACTS.md's
+    "Knowledge repositories" section / M4), keep only the ones that actually
+    exist, and load the collection. Returns (collection, partition_names), or
+    None if there's legitimately no data yet anywhere (collection missing, or
+    none of the candidate partitions exist) -- never raises for that case.
+
+    Milvus's `search()`/`query()` accept a list of partition names natively
+    and compute one global top-k ranking across all of them in a single RPC
+    (verified directly against this codebase's pymilvus usage), so searching
+    a conversation + N repositories needs no merge logic beyond building this
+    list.
     """
-    partition = _partition_name(conversation_id)
     _ensure_milvus_connected()
 
     if not utility.has_collection(settings.MILVUS_COLLECTION, using=_MILVUS_ALIAS):
@@ -343,35 +365,46 @@ def _get_loaded_partition_collection(conversation_id: str) -> tuple[Any, str] | 
 
     collection = Collection(settings.MILVUS_COLLECTION, using=_MILVUS_ALIAS)
 
-    if not collection.has_partition(partition):
-        logger.info("Partition %s does not exist yet for conversation %s", partition, conversation_id)
+    candidates = [_partition_name(conversation_id)] + [
+        _repository_partition_name(rid) for rid in (repository_ids or [])
+    ]
+    partitions = [p for p in candidates if collection.has_partition(p)]
+    if not partitions:
+        logger.info(
+            "None of the candidate partitions %s exist yet (conversation=%s)", candidates, conversation_id
+        )
         return None
 
     collection.load()
-    return collection, partition
+    return collection, partitions
 
 
 def _search_dense(
-    conversation_id: str, query_vector: list[float], top_k: int, file_id_filter: str | None = None
+    conversation_id: str,
+    query_vector: list[float],
+    top_k: int,
+    file_id_filter: str | None = None,
+    repository_ids: list[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Dense-only vector search against the `doc_chunks` Milvus collection,
-    scoped to this conversation's partition (and, if given, to a single
-    `file_id` -- used by the "multi" route's judge-triggered replan to pull
-    guaranteed content from a specific document rather than hoping
-    decompose_query's sub-questions happened to cover it).
+    scoped to the conversation's own partition plus any linked repositories'
+    partitions (and, if given, to a single `file_id` -- used by the "multi"
+    route's judge-triggered replan to pull guaranteed content from a
+    specific document rather than hoping decompose_query's sub-questions
+    happened to cover it).
 
     Returns an empty list (never raises) when Milvus is unreachable, the
-    collection doesn't exist yet, or the conversation's partition doesn't
-    exist yet (e.g. no files uploaded to this conversation, or files are
-    still indexing) -- all of those are legitimate "no context yet" states
-    that the caller turns into a friendly explanatory answer rather than an
-    error.
+    collection doesn't exist yet, or none of the candidate partitions exist
+    yet (e.g. no files uploaded to this conversation/its linked repositories,
+    or files are still indexing) -- all of those are legitimate "no context
+    yet" states that the caller turns into a friendly explanatory answer
+    rather than an error.
     """
     try:
-        setup = _get_loaded_partition_collection(conversation_id)
+        setup = _get_loaded_collection_and_partitions(conversation_id, repository_ids)
         if setup is None:
             return []
-        collection, partition = setup
+        collection, partitions = setup
 
         search_params = {"metric_type": "COSINE", "params": {"ef": 64}}
         results = collection.search(
@@ -379,8 +412,8 @@ def _search_dense(
             anns_field="dense_vector",
             param=search_params,
             limit=top_k,
-            partition_names=[partition],
-            expr=f'file_id == "{file_id_filter}"' if file_id_filter else None,
+            partition_names=partitions,
+            expr=build_file_id_expr([file_id_filter] if file_id_filter else None),
             output_fields=["chunk_id", "file_id", "file_type", "source_ref", "text"],
         )
 
@@ -404,29 +437,28 @@ def _search_dense(
 
 
 def _fetch_all_chunks_in_partition(
-    conversation_id: str, file_id_filter: str | None = None
+    conversation_id: str, file_id_filter: str | None = None, repository_ids: list[str] | None = None
 ) -> list[dict[str, Any]]:
-    """Fetch every chunk in this conversation's partition (no vector, just a
-    scalar filter) so BM25 can be scored client-side over the whole corpus
-    (optionally scoped to one `file_id`, same rationale as _search_dense's
-    `file_id_filter`). Fine at this project's scale (hundreds-to-thousands
-    of chunks per conversation partition, not millions). Returns [] (never
-    raises) on any Milvus issue, same "no context yet" convention as
-    _search_dense.
+    """Fetch every chunk in the conversation's partition plus any linked
+    repositories' partitions (no vector, just a scalar filter) so BM25 can be
+    scored client-side over the whole corpus (optionally scoped to one
+    `file_id`, same rationale as _search_dense's `file_id_filter`). Fine at
+    this project's scale (hundreds-to-thousands of chunks per partition, not
+    millions). Returns [] (never raises) on any Milvus issue, same "no
+    context yet" convention as _search_dense.
     """
     try:
-        setup = _get_loaded_partition_collection(conversation_id)
+        setup = _get_loaded_collection_and_partitions(conversation_id, repository_ids)
         if setup is None:
             return []
-        collection, partition = setup
+        collection, partitions = setup
 
-        expr = 'chunk_id != ""'
-        if file_id_filter:
-            expr += f' and file_id == "{file_id_filter}"'
+        file_expr = build_file_id_expr([file_id_filter] if file_id_filter else None)
+        expr = f'chunk_id != "" and {file_expr}' if file_expr else 'chunk_id != ""'
         rows = collection.query(
             expr=expr,
             output_fields=["chunk_id", "file_id", "file_type", "source_ref", "text"],
-            partition_names=[partition],
+            partition_names=partitions,
             limit=16384,
         )
         return [
@@ -458,16 +490,20 @@ def _tokenize(text: str) -> list[str]:
 
 
 def _search_bm25(
-    conversation_id: str, query: str, top_k: int, file_id_filter: str | None = None
+    conversation_id: str,
+    query: str,
+    top_k: int,
+    file_id_filter: str | None = None,
+    repository_ids: list[str] | None = None,
 ) -> list[dict[str, Any]]:
-    """BM25 search over every chunk in the conversation's partition
-    (optionally scoped to one `file_id`, see _fetch_all_chunks_in_partition).
-    Returns [] (never raises) if there are no chunks, or if `rank_bm25`
-    itself can't be imported (defensive -- it's a required dependency per
-    requirements.txt, but retrieve() should still degrade to dense-only
-    rather than 500 if it's somehow missing).
+    """BM25 search over every chunk in the conversation's + linked
+    repositories' partitions (optionally scoped to one `file_id`, see
+    _fetch_all_chunks_in_partition). Returns [] (never raises) if there are
+    no chunks, or if `rank_bm25` itself can't be imported (defensive -- it's
+    a required dependency per requirements.txt, but retrieve() should still
+    degrade to dense-only rather than 500 if it's somehow missing).
     """
-    all_chunks = _fetch_all_chunks_in_partition(conversation_id, file_id_filter)
+    all_chunks = _fetch_all_chunks_in_partition(conversation_id, file_id_filter, repository_ids)
     if not all_chunks:
         return []
 
@@ -582,10 +618,15 @@ def _real_rerank_scores(query: str, candidates: list[dict[str, Any]]) -> list[fl
 
 
 def retrieve(
-    conversation_id: str, query: str, top_k: int | None = None, file_id: str | None = None
+    conversation_id: str,
+    query: str,
+    top_k: int | None = None,
+    file_id: str | None = None,
+    repository_ids: list[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Retrieve context chunks for `query` within `conversation_id`'s
-    partition: dense search + BM25 search -> RRF fusion -> rerank -> top_k.
+    partition plus any linked repositories' partitions: dense search + BM25
+    search -> RRF fusion -> rerank -> top_k.
 
     `file_id`, when given, scopes both searches to that single document --
     used by the "multi" route's judge-triggered replan (see
@@ -594,20 +635,51 @@ def retrieve(
     it.
 
     Returns [] (never raises) if there's no data yet for this conversation
-    (same convention the dense-only version had) -- callers render that as
-    a friendly "no context found" answer, not an error.
+    or any of its linked repositories (same convention the dense-only
+    version had) -- callers render that as a friendly "no context found"
+    answer, not an error.
     """
     final_top_k = top_k or settings.TOP_K_RERANK
 
     query_vector = embed_query(query)
-    dense_hits = _search_dense(conversation_id, query_vector, settings.TOP_K_DENSE, file_id_filter=file_id)
-    bm25_hits = _search_bm25(conversation_id, query, settings.TOP_K_DENSE, file_id_filter=file_id)
+    dense_hits = _search_dense(
+        conversation_id, query_vector, settings.TOP_K_DENSE, file_id_filter=file_id, repository_ids=repository_ids
+    )
+    bm25_hits = _search_bm25(
+        conversation_id, query, settings.TOP_K_DENSE, file_id_filter=file_id, repository_ids=repository_ids
+    )
 
     if not dense_hits and not bm25_hits:
         return []
 
     fused = _rrf_fuse(dense_hits, bm25_hits, top_n=settings.RRF_TOP_N, k=settings.RRF_K)
-    return _rerank(query, fused, top_k=final_top_k)
+    reranked = _rerank(query, fused, top_k=final_top_k)
+    _attach_parent_texts(reranked)
+    return reranked
+
+
+def _attach_parent_texts(chunks: list[dict[str, Any]]) -> None:
+    """Parent-document / "small-to-big" retrieval (M6b): attach
+    chunk["parent_text"] (the whole page/section the chunk was cut from,
+    when one was recorded -- see ingestion-service's chunk_parent_text
+    writes) so prompt-building can expand to it, while chunk["text"] stays
+    the original small chunk for citation snippets. Mutates `chunks`
+    in-place; chunks with no parent row simply don't get the key, and
+    callers fall back to chunk["text"]. Never raises -- MSSQL being
+    unreachable here just means no expansion, not a failed query.
+    """
+    chunk_ids = [c["chunk_id"] for c in chunks if c.get("chunk_id")]
+    if not chunk_ids:
+        return
+    try:
+        parent_texts = db.get_parent_texts(chunk_ids)
+    except Exception as exc:
+        logger.warning("Failed to fetch parent texts for %d chunk(s): %s", len(chunk_ids), exc)
+        return
+    for chunk in chunks:
+        parent = parent_texts.get(chunk.get("chunk_id"))
+        if parent:
+            chunk["parent_text"] = parent
 
 
 # ---------------------------------------------------------------------------

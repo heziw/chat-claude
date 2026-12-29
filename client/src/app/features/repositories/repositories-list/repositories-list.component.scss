@@ -1,0 +1,205 @@
+.repositories-page {
+  max-width: 720px;
+  margin: 0 auto;
+  padding: 1.5rem;
+  display: flex;
+  flex-direction: column;
+  gap: 1.25rem;
+  height: 100%;
+  overflow-y: auto;
+}
+
+.page-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+
+  h2 {
+    margin: 0;
+    font-size: 1.3rem;
+  }
+
+  .back-link {
+    color: var(--color-text-muted);
+    text-decoration: none;
+    font-size: 0.85rem;
+  }
+}
+
+.create-form {
+  display: flex;
+  gap: 0.5rem;
+
+  input {
+    flex: 1;
+    border: 1px solid var(--color-border);
+    border-radius: var(--radius-md);
+    padding: 0.55rem 0.7rem;
+    font-size: 0.9rem;
+  }
+
+  button {
+    border: none;
+    border-radius: var(--radius-md);
+    background: var(--color-primary);
+    color: #fff;
+    font-weight: 600;
+    padding: 0.55rem 1rem;
+    white-space: nowrap;
+
+    &:hover:not(:disabled) {
+      background: var(--color-primary-hover);
+    }
+
+    &:disabled {
+      opacity: 0.6;
+    }
+  }
+}
+
+.page-error {
+  color: var(--color-danger);
+  font-size: 0.85rem;
+}
+
+.page-status {
+  color: var(--color-text-muted);
+  text-align: center;
+  padding: 2rem 0;
+}
+
+.repository-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.6rem;
+}
+
+.repository-card {
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-lg);
+  background: var(--color-surface);
+  padding: 0.85rem 1rem;
+}
+
+.repository-main {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 1rem;
+}
+
+.repository-info {
+  display: flex;
+  flex-direction: column;
+  gap: 0.2rem;
+}
+
+.repository-name {
+  font-weight: 600;
+  font-size: 1rem;
+}
+
+.repository-description {
+  font-size: 0.85rem;
+  color: var(--color-text-muted);
+}
+
+.repository-meta {
+  font-size: 0.75rem;
+  color: var(--color-text-muted);
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+}
+
+.shared-badge {
+  background: var(--color-bg);
+  border: 1px solid var(--color-border);
+  border-radius: 999px;
+  padding: 0.1rem 0.5rem;
+  font-size: 0.7rem;
+}
+
+.repository-actions {
+  display: flex;
+  gap: 0.5rem;
+  flex-shrink: 0;
+}
+
+.link-button {
+  background: none;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  padding: 0.3rem 0.6rem;
+  font-size: 0.78rem;
+  color: var(--color-text);
+
+  &.danger {
+    color: var(--color-danger);
+    border-color: var(--color-danger);
+  }
+}
+
+.share-panel {
+  margin-top: 0.75rem;
+  padding-top: 0.75rem;
+  border-top: 1px dashed var(--color-border);
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+
+.share-error {
+  color: var(--color-danger);
+  font-size: 0.8rem;
+}
+
+.share-add {
+  display: flex;
+  gap: 0.5rem;
+
+  input {
+    flex: 1;
+    border: 1px solid var(--color-border);
+    border-radius: var(--radius-md);
+    padding: 0.4rem 0.6rem;
+    font-size: 0.85rem;
+  }
+
+  button {
+    border: none;
+    border-radius: var(--radius-md);
+    background: var(--color-primary);
+    color: #fff;
+    padding: 0.4rem 0.8rem;
+    font-size: 0.82rem;
+
+    &:disabled {
+      opacity: 0.6;
+    }
+  }
+}
+
+.share-empty {
+  font-size: 0.8rem;
+  color: var(--color-text-muted);
+}
+
+.share-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.3rem;
+
+  li {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 0.82rem;
+  }
+}

@@ -12,7 +12,7 @@ import logging
 
 from celery import Celery
 
-from app import db, milvus_reader
+from app import milvus_reader, repositories_db
 from app.config import settings
 from app.summarizer import hierarchical_summarize, judge_summary
 
@@ -66,9 +66,9 @@ def summarize_file_task(
     Raises (and lets Celery mark FAILURE) if the file isn't indexed yet or
     has no chunks -- the caller sees this via GET /summarize/{task_id}.
     """
-    fm = db.get_file_metadata(file_id)
+    fm = repositories_db.resolve_file(file_id)
     if fm is None:
-        raise ValueError(f"No file_metadata row found for file_id={file_id}")
+        raise ValueError(f"No file_metadata or repository_files row found for file_id={file_id}")
 
     partition_name = fm.get("milvus_partition")
     if not partition_name:

@@ -9,6 +9,14 @@ export const routes: Routes = [
       import('./features/login/login.component').then((m) => m.LoginComponent)
   },
   {
+    path: 'repositories',
+    canActivate: [authGuard],
+    loadComponent: () =>
+      import('./features/repositories/repositories-list/repositories-list.component').then(
+        (m) => m.RepositoriesListComponent
+      )
+  },
+  {
     path: 'conversations',
     canActivate: [authGuard],
     loadComponent: () =>

@@ -4,6 +4,7 @@ import { RetrievalClient } from '../common/http/retrieval.client';
 import { SseParser } from '../common/sse/sse-parser';
 import { ConversationsService } from '../conversations/conversations.service';
 import { MessagesService } from '../conversations/messages.service';
+import { RepositoriesService } from '../repositories/repositories.service';
 
 const HISTORY_LIMIT = 20;
 
@@ -15,6 +16,7 @@ export class QueryService {
     private readonly retrievalClient: RetrievalClient,
     private readonly messagesService: MessagesService,
     private readonly conversationsService: ConversationsService,
+    private readonly repositoriesService: RepositoriesService,
   ) {}
 
   /**
@@ -45,6 +47,9 @@ export class QueryService {
       .filter((m) => m.role === 'user' || m.role === 'assistant')
       .map((m) => ({ role: m.role, content: m.content }));
 
+    const linkedRepositories = await this.repositoriesService.listForConversation(conversationId);
+    const repositoryIds = linkedRepositories.map((r) => r.id);
+
     res.setHeader('Content-Type', 'text/event-stream');
     res.setHeader('Cache-Control', 'no-cache');
     res.setHeader('Connection', 'keep-alive');
@@ -60,6 +65,7 @@ export class QueryService {
         thinkingLevel,
         conversation.system_prompt,
         images,
+        repositoryIds,
       );
     } catch (err: any) {
       this.logger.error(`Failed to reach retrieval-orchestrator: ${err.message}`);

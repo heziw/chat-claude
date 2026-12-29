@@ -1,0 +1,100 @@
+<div class="repositories-page">
+  <header class="page-header">
+    <h2>מאגרי ידע</h2>
+    <a routerLink="/conversations" class="back-link">← חזרה לשיחות</a>
+  </header>
+
+  <section class="create-form">
+    <input
+      type="text"
+      placeholder="שם המאגר"
+      [ngModel]="newName()"
+      (ngModelChange)="newName.set($event)"
+      [disabled]="isCreating()"
+    />
+    <input
+      type="text"
+      placeholder="תיאור (אופציונלי)"
+      [ngModel]="newDescription()"
+      (ngModelChange)="newDescription.set($event)"
+      [disabled]="isCreating()"
+    />
+    <button type="button" (click)="createRepository()" [disabled]="isCreating() || !newName().trim()">
+      {{ isCreating() ? 'יוצר...' : '+ מאגר חדש' }}
+    </button>
+  </section>
+
+  @if (errorMessage()) {
+    <div class="page-error">{{ errorMessage() }}</div>
+  }
+
+  @if (isLoading()) {
+    <div class="page-status">טוען מאגרים...</div>
+  } @else if (repositories().length === 0) {
+    <div class="page-status">אין מאגרי ידע עדיין. צור מאגר כדי להתחיל.</div>
+  } @else {
+    <ul class="repository-list">
+      @for (repository of repositories(); track repository.id) {
+        <li class="repository-card">
+          <div class="repository-main">
+            <div class="repository-info">
+              <span class="repository-name">{{ repository.name }}</span>
+              @if (repository.description) {
+                <span class="repository-description">{{ repository.description }}</span>
+              }
+              <span class="repository-meta">
+                נוצר ב-{{ formatCreatedAt(repository.created_at) }}
+                @if (!isOwner(repository)) {
+                  <span class="shared-badge">שותף איתך</span>
+                }
+              </span>
+            </div>
+            <div class="repository-actions">
+              @if (isOwner(repository)) {
+                <button type="button" class="link-button" (click)="toggleSharePanel(repository)">
+                  🔗 שיתוף
+                </button>
+                <button type="button" class="link-button danger" (click)="removeRepository(repository)">
+                  מחק
+                </button>
+              }
+            </div>
+          </div>
+
+          @if (expandedShareId() === repository.id) {
+            <div class="share-panel">
+              @if (shareError()) {
+                <div class="share-error">{{ shareError() }}</div>
+              }
+              <div class="share-add">
+                <input
+                  type="text"
+                  placeholder="מזהה משתמש (user id)"
+                  [ngModel]="shareUserId()"
+                  (ngModelChange)="shareUserId.set($event)"
+                />
+                <button type="button" (click)="grantAccess(repository)" [disabled]="!shareUserId().trim()">
+                  שתף
+                </button>
+              </div>
+              @if (accessGrants().length === 0) {
+                <div class="share-empty">המאגר לא משותף עם אף אחד</div>
+              } @else {
+                <ul class="share-list">
+                  @for (grant of accessGrants(); track grant.user_id) {
+                    <li>
+                      <span>{{ grant.user_id }}</span>
+                      <button type="button" class="link-button danger" (click)="revokeAccess(repository, grant.user_id)">
+                        ✕
+                      </button>
+                    </li>
+                  }
+                </ul>
+              }
+            </div>
+          }
+        </li>
+      }
+    </ul>
+  }
+</div>

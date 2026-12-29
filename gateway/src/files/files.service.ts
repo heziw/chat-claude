@@ -1,6 +1,6 @@
 import { BadRequestException, Injectable, Logger } from '@nestjs/common';
 import * as fs from 'fs/promises';
-import { IngestionClient, IngestStatusResponse } from '../common/http/ingestion.client';
+import { FileDownloadStream, IngestionClient, IngestStatusResponse } from '../common/http/ingestion.client';
 
 export interface UploadResult {
   task_id: string;
@@ -53,5 +53,9 @@ export class FilesService {
       );
     }
     return this.ingestionClient.getStatus(resolvedTaskId);
+  }
+
+  async downloadFile(fileId: string): Promise<FileDownloadStream> {
+    return this.ingestionClient.downloadConversationFile(fileId);
   }
 }

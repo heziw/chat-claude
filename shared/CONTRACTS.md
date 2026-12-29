@@ -53,13 +53,77 @@ CREATE TABLE file_metadata (
   error_message NVARCHAR(MAX) NULL,
   created_at DATETIMEOFFSET NOT NULL DEFAULT SYSDATETIMEOFFSET()
 );
+
+-- Knowledge repositories: persistent, named document collections, independent
+-- of any single conversation (see "Knowledge repositories" section below for
+-- the full design). repository_files deliberately mirrors file_metadata's
+-- shape rather than a polymorphic owner column on file_metadata itself --
+-- repositories and conversation-files have genuinely different lifecycles
+-- (long-lived/bulk/curated vs. ephemeral/retention-scoped), and
+-- file_metadata.conversation_id's NOT NULL+CASCADE is assumed by a lot of
+-- already-working code that shouldn't be touched.
+CREATE TABLE knowledge_repositories (
+  id NVARCHAR(36) PRIMARY KEY,
+  name NVARCHAR(255) NOT NULL,
+  description NVARCHAR(MAX) NULL,
+  created_by NVARCHAR(36) NOT NULL REFERENCES users(id),
+  pipeline_config NVARCHAR(MAX) NOT NULL DEFAULT '{}', -- JSON: {"post_steps": [...]}, see "Knowledge repositories"
+  created_at DATETIMEOFFSET NOT NULL DEFAULT SYSDATETIMEOFFSET()
+);
+
+-- Private-by-default sharing: a repository is visible/usable only by its
+-- creator (knowledge_repositories.created_by) unless an explicit grant
+-- exists here. No role/department-based ACL -- out of scope by design.
+CREATE TABLE repository_access (
+  repository_id NVARCHAR(36) NOT NULL REFERENCES knowledge_repositories(id) ON DELETE CASCADE,
+  user_id NVARCHAR(36) NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  granted_at DATETIMEOFFSET NOT NULL DEFAULT SYSDATETIMEOFFSET(),
+  PRIMARY KEY (repository_id, user_id)
+);
+
+CREATE TABLE repository_files (
+  id NVARCHAR(36) PRIMARY KEY,
+  repository_id NVARCHAR(36) NOT NULL REFERENCES knowledge_repositories(id) ON DELETE CASCADE,
+  original_name NVARCHAR(500) NOT NULL,
+  file_type NVARCHAR(20) NOT NULL,
+  nfs_path NVARCHAR(1000) NOT NULL,
+  size_bytes BIGINT NOT NULL,
+  index_status NVARCHAR(20) NOT NULL DEFAULT 'pending', -- same vocabulary as file_metadata.index_status
+  milvus_partition NVARCHAR(100) NULL, -- repo_<repository_id без מקפים>, see partition naming below
+  structured_store_ref NVARCHAR(1000) NULL,
+  error_message NVARCHAR(MAX) NULL,
+  summary NVARCHAR(MAX) NULL, -- optional post-ingest step output, see "Knowledge repositories"
+  translated_text NVARCHAR(MAX) NULL, -- optional post-ingest step output
+  created_at DATETIMEOFFSET NOT NULL DEFAULT SYSDATETIMEOFFSET()
+);
+
+-- A chat conversation may optionally draw additional retrieval context from
+-- one or more repositories, on top of its own uploaded files.
+CREATE TABLE conversation_repositories (
+  conversation_id NVARCHAR(36) NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+  repository_id NVARCHAR(36) NOT NULL REFERENCES knowledge_repositories(id) ON DELETE CASCADE,
+  PRIMARY KEY (conversation_id, repository_id)
+);
+
+-- Parent-document ("small-to-big") retrieval: chunk_id -> the larger
+-- surrounding text (section/page) to actually send to the generation model
+-- once that chunk is retrieved, while the small chunk itself stays what gets
+-- embedded/matched. No FK on owner_id (resolved via owner_kind against
+-- either conversations or knowledge_repositories) -- same "no polymorphic
+-- column" reasoning as repository_files.
+CREATE TABLE chunk_parent_text (
+  chunk_id NVARCHAR(64) PRIMARY KEY, -- matches Milvus doc_chunks.chunk_id
+  parent_text NVARCHAR(MAX) NOT NULL,
+  owner_kind NVARCHAR(20) NOT NULL, -- 'conversation' | 'repository'
+  owner_id NVARCHAR(36) NOT NULL
+);
 ```
 
 **Drivers**: Python services use `python-tds` (pytds — pure-Python TDS client, no ODBC/system driver needed, consistent with the project's minimal-dependency-footprint preference for an air-gapped registry). Gateway (NestJS) uses the `mssql` npm package (tedious-based).
 
 **Env vars** (replace the old single `POSTGRES_URL`): `MSSQL_HOST`, `MSSQL_PORT` (default `1433`), `MSSQL_DATABASE`, `MSSQL_USER`, `MSSQL_PASSWORD`. Local dev: a disposable `mcr.microsoft.com/mssql/server` container (see `docker-compose.yml`). Production: point these at the existing enterprise SQL Server — nothing in this repo deploys an MSSQL instance for production (see Helm chart README, same pattern Postgres had before).
 
-Partition/collection naming: Milvus partition name = `conv_<conversation_id без מקפים>` (UUID hex, Milvus לא מאפשר מקפים בשמות partition).
+Partition/collection naming: Milvus partition name = `conv_<conversation_id без מקפים>` (UUID hex, Milvus לא מאפשר מקפים בשמות partition) לקבצי שיחה, או `repo_<repository_id без מקפים>` לקבצי מאגר ידע (ראו "Knowledge repositories" למטה). שני הסכמות משתמשות באותו collection `doc_chunks` — אין שדה `repository_id` נפרד בסכמת Milvus (`doc_chunks` נוצר בלי `enable_dynamic_field`, ואין נתיב נתמך להוסיף שדה לקולקציה קיימת ב-pymilvus הסינכרוני/Milvus 2.4.9 הקיימים כאן) — קבצי מאגר נכתבים עם `conversation_id=""` (ממילא היה כבר רק שדה גיבוי/דיבוג, לא load-bearing באף `expr=` filter), וההפרדה האמיתית נעשית לגמרי דרך שם ה-partition + `file_id`.
 
 ## Milvus collection schema (collection name: `doc_chunks`)
 
@@ -111,6 +175,20 @@ Partition לכל conversation. Index: `HNSW` על dense_vector (cosine), sparse 
 - `POST /conversations/:id/files` (multipart proxy ל-ingestion-service `/ingest`)
 - `GET /conversations/:id/files/:fileId/status` (proxy ל-ingestion-service, גם SSE push דרך `/conversations/:id/events`)
 - `POST /conversations/:id/query` — body: `{question, thinking_level?, images?}` (עד 4 data URLs, ראו "images" למטה; גוף הבקשה מוגדל ל-25mb ב-`main.ts` כדי להכיל אותם). `question` יכול להיות ריק **רק** אם `images` לא ריק (שליחת תמונה בלי כיתוב) — אחרת 400. שולף את `system_prompt` של השיחה מ-MSSQL בעצמו (לא מגיע מה-client) ומצרף אותו לבקשה ל-retrieval-orchestrator. → SSE proxy ל-retrieval-orchestrator `/query`, שומר message+citations+attachments ב-MSSQL אחרי `done`
+
+## Knowledge repositories (מאגרי מידע)
+
+מאגר ידע הוא אוסף מסמכים קבוע ובעל שם, **עצמאי מכל שיחה בודדת** — בניגוד לקבצים שמועלים היום ישירות לשיחה (שקיימים רק כל עוד השיחה קיימת), מאגר נוצר פעם אחת, אפשר למלא אותו בכמות גדולה של קבצים בבת אחת (נתיב לתיקייה או כמה קבצים), ולקשר אותו לכמה שיחות שרוצות לשאול עליו. התפיסה האדריכלית המלאה (כולל הסיבות ל-"לא LangChain", מודל ההרשאות, והחלטת סכמת ה-Milvus) מתועדת ב-`/home/hezi/.claude/plans/gleaming-sprouting-scott.md`; כאן רק החוזה בפועל.
+
+**הרשאות — פרטי כברירת מחדל**: מאגר גלוי/שמיש רק ל-`created_by` שלו, אלא אם יש שורת הרשאה מתאימה ב-`repository_access`. כל endpoint שנוגע במאגר (ingest, query, קישור לשיחה, הורדת קובץ, מחיקה) בודק את זה דרך `repositories.service.ts`'s `getAccessible()` ב-gateway (אותו דפוס בדיוק כמו `conversationsService.getOwned()` הקיים).
+
+**זיהוי קבצים חוצה-טבלאות**: בהינתן `file_id` גולמי, הקוד תמיד בודק קודם ב-`file_metadata` (קבצי שיחה) ורק אם לא נמצא שם — ב-`repository_files` (קבצי מאגר). זה הדפוס החדש היחיד ש-structured-data-agent, summarization-service, ו-קוד ה-citations/download צריכים לאמץ.
+
+**Pipeline גמיש בלי LangChain**: `knowledge_repositories.pipeline_config` הוא JSON עם `{"post_steps": [...]}` — רשימת שמות שלבים אופציונליים (`"contextual_retrieval"`, `"parent_document"`, `"summarize"`, `"translate"`) שמופעלים דרך Celery `chain()` רגיל (כבר תלות קיימת, לא נוספה) — לא "agent" או graph דינמי. כל שלב הוא פונקציית Python בודדת שעוקבת אחרי אותו דפוס MOCK_LLM-aware כמו `vision.py`/`embeddings.py` הקיימים.
+
+**ניתוב structured/summarize במאגר גדול**: מאגר יכול להכיל הרבה קבצים מובניים (xlsx/csv/json) בבת אחת — אי אפשר יותר לדרוש "בדיוק קובץ מובנה אחד" כמו בשיחה בודדת. הפתרון: קריאת LLM **בודדת וחסומה** לבחירת הקובץ הנכון מתוך המועמדים (לא לולאת agent) — מכליל בדיוק את `_select_summarize_target()` הקיים (file-name match → בדיקת רלוונטיות חד-פעמית → fallback), עם `_select_structured_target()` חדש שעוקב אחרי אותו תבנית בדיוק.
+
+**שמות partition ב-Milvus**: `repo_<repository_id ללא מקפים>`, מקביל ל-`conv_<conversation_id ללא מקפים>` הקיים — אין שדה `repository_id` נפרד בסכמת `doc_chunks` (ראו למעלה).
 
 ## thinking_level (נבחר ע"י המשתמש, לא קבוע מראש)
 

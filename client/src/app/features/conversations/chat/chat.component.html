@@ -6,15 +6,66 @@
 >
   <header class="chat-header">
     <h2>{{ conversation()?.title ?? 'שיחה' }}</h2>
-    <button
-      type="button"
-      class="settings-toggle"
-      (click)="toggleSettings()"
-      title="הגדרות שיחה (system prompt מותאם אישית)"
-    >
-      ⚙️
-    </button>
+    <div class="header-actions">
+      <button
+        type="button"
+        class="settings-toggle"
+        (click)="toggleRepoPanel()"
+        title="מאגרי ידע מקושרים לשיחה זו"
+      >
+        📚
+      </button>
+      <button
+        type="button"
+        class="settings-toggle"
+        (click)="toggleSettings()"
+        title="הגדרות שיחה (system prompt מותאם אישית)"
+      >
+        ⚙️
+      </button>
+    </div>
   </header>
+
+  @if (sourceViewError()) {
+    <div class="source-view-error">{{ sourceViewError() }}</div>
+  }
+
+  @if (isRepoPanelOpen()) {
+    <section class="settings-panel repo-panel">
+      <label for="repo-link-select">קשר מאגר ידע לשיחה זו</label>
+      @if (repoError()) {
+        <div class="repo-error">{{ repoError() }}</div>
+      }
+      <div class="repo-link-row">
+        <select
+          id="repo-link-select"
+          [ngModel]="repoToLink()"
+          (ngModelChange)="repoToLink.set($event)"
+        >
+          <option value="" disabled selected>בחר מאגר...</option>
+          @for (repo of linkableRepositories(); track repo.id) {
+            <option [value]="repo.id">{{ repo.name }}</option>
+          }
+        </select>
+        <button type="button" (click)="linkRepository()" [disabled]="!repoToLink() || isLinkingRepo()">
+          {{ isLinkingRepo() ? 'מקשר...' : 'קשר' }}
+        </button>
+      </div>
+
+      @if (linkedRepositories().length === 0) {
+        <div class="repo-empty">אין מאגרים מקושרים לשיחה זו</div>
+      } @else {
+        <ul class="repo-linked-list">
+          @for (repo of linkedRepositories(); track repo.id) {
+            <li>
+              <span>{{ repo.name }}</span>
+              <button type="button" class="secondary" (click)="unlinkRepository(repo.id)">בטל קישור</button>
+            </li>
+          }
+        </ul>
+      }
+    </section>
+  }
 
   @if (isSettingsOpen()) {
     <section class="settings-panel">
@@ -96,6 +147,11 @@
                 @if (expandedCitationKey() === citationKey(message.id, $index)) {
                   <div class="citation-snippet">
                     {{ citation.snippet ?? 'אין תצוגה מקדימה זמינה' }}
+                    @if (citation.file_id) {
+                      <button type="button" class="view-source-link" (click)="viewSource(citation)">
+                        📄 {{ citation.original_name ?? 'פתח מסמך מקורי' }}
+                      </button>
+                    }
                   </div>
                 }
               }
@@ -140,6 +196,11 @@
                 @if (expandedCitationKey() === citationKey('streaming', $index)) {
                   <div class="citation-snippet">
                     {{ citation.snippet ?? 'אין תצוגה מקדימה זמינה' }}
+                    @if (citation.file_id) {
+                      <button type="button" class="view-source-link" (click)="viewSource(citation)">
+                        📄 {{ citation.original_name ?? 'פתח מסמך מקורי' }}
+                      </button>
+                    }
                   </div>
                 }
               }

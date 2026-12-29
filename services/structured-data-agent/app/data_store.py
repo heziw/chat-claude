@@ -46,8 +46,15 @@ class StructuredDataNotFoundError(Exception):
     """Raised when no parquet side-store can be located for a file_id."""
 
 
-def _structured_dir(conversation_id: str) -> Path:
+def structured_dir_for_conversation(conversation_id: str) -> Path:
     return Path(settings.NFS_ROOT_PATH) / conversation_id / "structured"
+
+
+def structured_dir_for_repository(repository_id: str) -> Path:
+    """Repository-owned counterpart of structured_dir_for_conversation --
+    mirrors ingestion-service's _write_repository_structured_side_store
+    (see CONTRACTS.md "Knowledge repositories")."""
+    return Path(settings.NFS_ROOT_PATH) / "repositories" / repository_id / "structured"
 
 
 def _sheet_name_from_path(path: Path, file_id: str) -> str:
@@ -87,11 +94,17 @@ def _load_from_ref(structured_store_ref: str, file_id: str) -> dict[str, pd.Data
 
 
 def load_dataframes(
-    file_id: str, structured_store_ref: str | None, conversation_id: str
+    file_id: str, structured_store_ref: str | None, structured_dir: Path
 ) -> dict[str, pd.DataFrame]:
     """Return ``{sheet_name: DataFrame}``. A single-sheet file yields
     ``{"default": df}``; a multi-sheet xlsx yields one entry per sheet.
     Raises ``StructuredDataNotFoundError`` if nothing can be located.
+
+    `structured_dir` is the fallback-scan directory to use if
+    `structured_store_ref` doesn't resolve -- the caller computes it via
+    `structured_dir_for_conversation`/`structured_dir_for_repository`
+    depending on which table the file_id resolved against (see
+    CONTRACTS.md's two-table file-resolution convention).
     """
     dfs: dict[str, pd.DataFrame] | None = None
 
@@ -99,7 +112,6 @@ def load_dataframes(
         dfs = _load_from_ref(structured_store_ref, file_id)
 
     if not dfs:
-        structured_dir = _structured_dir(conversation_id)
         single = structured_dir / f"{file_id}.parquet"
         if single.exists():
             dfs = {DEFAULT_SHEET_NAME: pd.read_parquet(single)}
@@ -111,7 +123,7 @@ def load_dataframes(
     if not dfs:
         raise StructuredDataNotFoundError(
             f"No parquet side-store found for file_id={file_id!r} "
-            f"(structured_store_ref={structured_store_ref!r}, conversation_id={conversation_id!r})"
+            f"(structured_store_ref={structured_store_ref!r}, structured_dir={structured_dir!r})"
         )
 
     return dfs

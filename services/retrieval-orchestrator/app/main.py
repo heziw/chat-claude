@@ -61,6 +61,11 @@ class HistoryMessage(BaseModel):
 class QueryRequest(BaseModel):
     conversation_id: str
     question: str
+    # Knowledge repositories linked to this conversation (see CONTRACTS.md
+    # "Knowledge repositories" / M3) -- every route unions these
+    # repositories' ready files with the conversation's own, and retrieval
+    # searches their Milvus partitions alongside the conversation's own.
+    repository_ids: list[str] | None = None
     history: list[HistoryMessage] | None = None
     thinking_level: str = "standard"  # "fast"|"standard"|"deep" -- see CONTRACTS.md
     # Conversation-level custom instruction (see conversations.system_prompt in
@@ -95,11 +100,52 @@ async def _stream_words(text: str) -> AsyncIterator[str]:
         yield _sse_event("token", delta)
 
 
+_PAGE_RE = re.compile(r"עמוד (\d+)")
+
+
+def _parse_page(source_ref: str | None) -> int | None:
+    """Best-effort page number extraction from a source_ref like "עמוד 12"
+    (M8 "view original document" -- lets the client open a PDF.js viewer
+    straight to the right page). No schema change: this is derived at
+    citation-build time, not stored anywhere. Returns None for source_refs
+    with no page number (DOCX section refs, "נתון מובנה", "סיכום מסמך", ...).
+    """
+    if not source_ref:
+        return None
+    m = _PAGE_RE.search(source_ref)
+    return int(m.group(1)) if m else None
+
+
+def _build_file_meta_map(*file_lists: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    """{file_id: {original_name, repository_id}} built from the unioned
+    structured/embedding file lists (M4's _get_file_counts) -- used to
+    enrich factual/multi citations (M8), which only carry a bare file_id
+    off the Milvus chunk itself. `repository_id` is absent/None for
+    conversation-owned files (file_metadata has no such column), present
+    for repository-owned ones (see db.py's list_ready_files_for_repositories)
+    -- the client uses its presence to pick which download endpoint to call.
+    """
+    meta: dict[str, dict[str, Any]] = {}
+    for files in file_lists:
+        for f in files:
+            meta[str(f["id"])] = {
+                "original_name": f.get("original_name"),
+                "repository_id": f.get("repository_id"),
+            }
+    return meta
+
+
 def _build_prompt(question: str, chunks: list[dict[str, Any]], history: list[HistoryMessage] | None) -> str:
     """Render the question + retrieved chunks (with source_ref) into a
-    single prompt string for the generation LLM."""
+    single prompt string for the generation LLM. Uses each chunk's
+    parent_text (the whole page/section it was cut from) when available --
+    parent-document retrieval (M6b) -- falling back to the chunk's own text
+    otherwise. Citation snippets (built separately, see
+    _stream_chunks_and_generate) deliberately keep using the small chunk
+    text, not this expanded version."""
     context_block = "\n\n".join(
-        f"[מקור: {chunk.get('source_ref') or 'לא ידוע'}]\n{chunk.get('text') or ''}" for chunk in chunks
+        f"[מקור: {chunk.get('source_ref') or 'לא ידוע'}]\n{chunk.get('parent_text') or chunk.get('text') or ''}"
+        for chunk in chunks
     )
     history_block = ""
     if history:
@@ -116,18 +162,27 @@ def _build_prompt(question: str, chunks: list[dict[str, Any]], history: list[His
     return f"{history_block}שאלה: {question}\n\n(לא נמצא הקשר רלוונטי בשיחה זו.)"
 
 
-def _get_file_counts(conversation_id: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Returns (structured_ready_files, embedding_ready_files) for this
-    conversation, newest-first. Never raises -- if MSSQL is unreachable
-    this degrades to "no files known yet" (both empty), which routes to the
-    factual path, i.e. the exact same behavior this service had before the
-    routing feature existed.
+def _get_file_counts(
+    conversation_id: str, repository_ids: list[str] | None = None
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Returns (structured_ready_files, embedding_ready_files), unioning the
+    conversation's own files with every linked repository's ready files
+    (newest-first within each source, conversation files first) -- see
+    CONTRACTS.md "Knowledge repositories" / M4. Never raises -- if MSSQL is
+    unreachable this degrades to "no files known yet" (both empty), which
+    routes to the factual path, i.e. the exact same behavior this service
+    had before the routing feature existed.
     """
     try:
         files = db.list_files_for_conversation(conversation_id)
     except Exception as exc:
         logger.warning("Could not list files for conversation %s: %s", conversation_id, exc)
-        return [], []
+        files = []
+
+    try:
+        files = files + db.list_ready_files_for_repositories(repository_ids or [])
+    except Exception as exc:
+        logger.warning("Could not list repository files for %s: %s", repository_ids, exc)
 
     structured = [
         f for f in files if f.get("file_type") in STRUCTURED_FILE_TYPES and f.get("index_status") == "ready"
@@ -144,11 +199,14 @@ async def _stream_chunks_and_generate(
     history: list[HistoryMessage] | None,
     thinking_level: str = "standard",
     system_prompt: str | None = None,
+    file_meta: dict[str, dict[str, Any]] | None = None,
 ) -> AsyncIterator[str]:
     """Shared tail end of the factual and multi routes: render a prompt
     from `chunks`, stream generation tokens, then one `citation` event per
     chunk, then `done`. Exactly the event sequence the dense-only version
-    of this service always produced.
+    of this service always produced, now enriched (M8) with
+    original_name/page/repository_id so the client can offer a "view
+    original document" action per citation -- see _build_file_meta_map.
     """
     prompt = _build_prompt(question, chunks, history)
 
@@ -158,10 +216,15 @@ async def _stream_chunks_and_generate(
         yield _sse_event("token", delta)
 
     for chunk in chunks:
+        file_id = chunk.get("file_id")
+        meta = (file_meta or {}).get(str(file_id), {})
         citation = {
             "source_ref": chunk.get("source_ref"),
             "snippet": (chunk.get("text") or "")[:300],
-            "file_id": chunk.get("file_id"),
+            "file_id": file_id,
+            "original_name": meta.get("original_name"),
+            "page": _parse_page(chunk.get("source_ref")),
+            "repository_id": meta.get("repository_id"),
         }
         yield _sse_event("citation", json.dumps(citation, ensure_ascii=False))
 
@@ -200,7 +263,7 @@ async def _handle_general(req: QueryRequest) -> AsyncIterator[str]:
     yield _sse_event("done", json.dumps({"chunks_used": 0}))
 
 
-async def _handle_factual(req: QueryRequest) -> AsyncIterator[str]:
+async def _handle_factual(req: QueryRequest, file_meta: dict[str, dict[str, Any]]) -> AsyncIterator[str]:
     """Default route: hybrid retrieval (dense+BM25/RRF/rerank) + generation.
     This is the original (previously dense-only) path, now backed by
     app.retrieval.retrieve's hybrid implementation -- same inputs/outputs.
@@ -209,18 +272,121 @@ async def _handle_factual(req: QueryRequest) -> AsyncIterator[str]:
     matched, not that none were ever uploaded.
     """
     yield _sse_event("status", "מחפש ומנתח מידע רלוונטי...")
-    chunks = retrieve(conversation_id=req.conversation_id, query=req.question, top_k=settings.TOP_K_RERANK)
+    chunks = retrieve(
+        conversation_id=req.conversation_id,
+        query=req.question,
+        top_k=settings.TOP_K_RERANK,
+        repository_ids=req.repository_ids,
+    )
     async for event in _stream_chunks_and_generate(
-        req.question, chunks, req.history, req.thinking_level, system_prompt=req.system_prompt
+        req.question, chunks, req.history, req.thinking_level, system_prompt=req.system_prompt, file_meta=file_meta
     ):
         yield event
 
 
+def _select_structured_target(
+    question: str, structured_files: list[dict[str, Any]]
+) -> dict[str, Any] | None:
+    """Pick which ready xlsx/csv/json file a question is about, now that
+    classify_query's "structured" rule fires on *at least one* ready
+    structured file (conversation-owned or repository-owned, unioned by
+    _get_file_counts) rather than requiring exactly one -- see CONTRACTS.md
+    "Knowledge repositories" / M5. Mirrors _select_summarize_target's
+    precedence, substituting a filename-overlap probe for the
+    retrieval-based probe (structured files aren't chunked into Milvus, so
+    there's nothing to hybrid-search):
+      1. The question names exactly one file (by original filename) --
+         unambiguous, wins outright.
+      2. The question has some specific focus (not just a bare aggregation
+         question) -- one bounded LLM call (real mode) / keyword-overlap
+         against filenames (mock mode) picks the best-matching file.
+      3. No signal either way -- most recently added, same default shape as
+         _select_summarize_target.
+    """
+    if len(structured_files) <= 1:
+        return structured_files[0] if structured_files else None
+
+    q_lower = question.lower()
+    name_matches = [
+        f for f in structured_files if f.get("original_name") and str(f["original_name"]).lower() in q_lower
+    ]
+    if len(name_matches) == 1:
+        return name_matches[0]
+
+    if _has_specific_focus(question):
+        picked = (
+            _llm_select_structured_target(question, structured_files)
+            if not settings.MOCK_LLM
+            else None
+        )
+        if picked is None:
+            picked = _keyword_select_structured_target(question, structured_files)
+        if picked is not None:
+            return picked
+
+    return structured_files[0]
+
+
+def _keyword_select_structured_target(
+    question: str, structured_files: list[dict[str, Any]]
+) -> dict[str, Any] | None:
+    """Mock-mode (and real-mode LLM-call-failure fallback) heuristic: score
+    each file by the word-overlap between the question and its filename,
+    same style as retrieval.py's _mock_rerank_scores."""
+    q_tokens = set(re.findall(r"\w+", question.lower()))
+    scored = [
+        (f, len(q_tokens & set(re.findall(r"\w+", str(f.get("original_name") or "").lower()))))
+        for f in structured_files
+    ]
+    scored.sort(key=lambda pair: pair[1], reverse=True)
+    best_file, best_score = scored[0]
+    return best_file if best_score > 0 else None
+
+
+def _llm_select_structured_target(
+    question: str, structured_files: list[dict[str, Any]]
+) -> dict[str, Any] | None:
+    """One bounded LLM call (not an agent loop) to pick the file most
+    relevant to `question` among several candidates by filename alone --
+    the same "single-shot disambiguation" pattern as
+    retrieval.py's _llm_classify. Returns None on any failure (unreachable
+    service, non-2xx, unparseable/non-matching response), triggering the
+    keyword-overlap fallback in _select_structured_target.
+    """
+    names = [str(f.get("original_name") or f["id"]) for f in structured_files]
+    url = f"{settings.VLLM_ROUTER_URL.rstrip('/')}/chat/completions"
+    prompt = (
+        "להלן שאלה ורשימת שמות קבצים של נתונים מובנים (טבלאיים). ציין איזה קובץ "
+        "הכי רלוונטי לשאלה. החזר JSON בלבד בפורמט: "
+        '{"filename": "<one of the names below, exactly as given>"}\n\n'
+        f"קבצים: {json.dumps(names, ensure_ascii=False)}\n"
+        f"שאלה: {question}"
+    )
+    payload = {"model": settings.VLLM_ROUTER_MODEL, "messages": [{"role": "user", "content": prompt}]}
+    try:
+        with httpx.Client(timeout=settings.HTTP_TIMEOUT_SECONDS) as client:
+            resp = client.post(url, json=payload)
+            resp.raise_for_status()
+            data = resp.json()
+        content = data["choices"][0]["message"]["content"]
+        parsed = json.loads(content)
+        picked_name = parsed.get("filename")
+        match = next(
+            (f for f in structured_files if str(f.get("original_name")) == picked_name), None
+        )
+        if match is not None:
+            return match
+        logger.warning("Router LLM picked unknown filename %r; falling back to heuristic", picked_name)
+    except Exception as exc:
+        logger.warning("Router LLM structured-target selection failed (%s); falling back to heuristic", exc)
+    return None
+
+
 async def _handle_structured(req: QueryRequest, structured_file: dict[str, Any]) -> AsyncIterator[str]:
-    """Route a question to structured-data-agent for the conversation's
-    single ready xlsx/csv/json file, then stream its `answer` as tokens
-    with a single synthetic citation (no chunk/source_ref -- the data isn't
-    chunked, it's a NL->pandas query over the whole file).
+    """Route a question to structured-data-agent for the selected ready
+    xlsx/csv/json file (see _select_structured_target), then stream its
+    `answer` as tokens with a single synthetic citation (no chunk/source_ref
+    -- the data isn't chunked, it's a NL->pandas query over the whole file).
 
     Emits one `reasoning` event (the generated pandas plan's steps, plus the
     judge's verdict when thinking_level=="deep") before streaming the
@@ -247,7 +413,14 @@ async def _handle_structured(req: QueryRequest, structured_file: dict[str, Any])
     async for event in _stream_words(answer):
         yield event
 
-    citation = {"source_ref": "נתון מובנה", "snippet": answer[:300], "file_id": file_id}
+    citation = {
+        "source_ref": "נתון מובנה",
+        "snippet": answer[:300],
+        "file_id": file_id,
+        "original_name": structured_file.get("original_name"),
+        "page": None,
+        "repository_id": structured_file.get("repository_id"),
+    }
     yield _sse_event("citation", json.dumps(citation, ensure_ascii=False))
     yield _sse_event("done", json.dumps({"chunks_used": 1}))
 
@@ -269,7 +442,10 @@ def _has_specific_focus(question: str) -> bool:
 
 
 def _select_summarize_target(
-    question: str, conversation_id: str, embedding_files: list[dict[str, Any]]
+    question: str,
+    conversation_id: str,
+    embedding_files: list[dict[str, Any]],
+    repository_ids: list[str] | None = None,
 ) -> dict[str, Any] | None:
     """Pick which embedding-indexed file a "summarize" question is about.
 
@@ -301,7 +477,12 @@ def _select_summarize_target(
         return name_matches[0]
 
     if _has_specific_focus(question):
-        probe_chunks = retrieve(conversation_id=conversation_id, query=question, top_k=settings.TOP_K_DENSE)
+        probe_chunks = retrieve(
+            conversation_id=conversation_id,
+            query=question,
+            top_k=settings.TOP_K_DENSE,
+            repository_ids=repository_ids,
+        )
         counts: dict[str, int] = {}
         for c in probe_chunks:
             fid = c.get("file_id")
@@ -330,7 +511,7 @@ async def _handle_summarize(
     """
     yield _sse_event("status", "בוחר קובץ מתאים לסיכום...")
     target = (
-        _select_summarize_target(req.question, req.conversation_id, embedding_files)
+        _select_summarize_target(req.question, req.conversation_id, embedding_files, req.repository_ids)
         if embedding_files
         else (structured_files[0] if structured_files else None)
     )
@@ -373,12 +554,21 @@ async def _handle_summarize(
     async for event in _stream_words(summary):
         yield event
 
-    citation = {"source_ref": "סיכום מסמך", "snippet": summary[:300], "file_id": file_id}
+    citation = {
+        "source_ref": "סיכום מסמך",
+        "snippet": summary[:300],
+        "file_id": file_id,
+        "original_name": target.get("original_name"),
+        "page": None,
+        "repository_id": target.get("repository_id"),
+    }
     yield _sse_event("citation", json.dumps(citation, ensure_ascii=False))
     yield _sse_event("done", json.dumps({"chunks_used": 1}))
 
 
-async def _handle_multi(req: QueryRequest, embedding_files: list[dict[str, Any]]) -> AsyncIterator[str]:
+async def _handle_multi(
+    req: QueryRequest, embedding_files: list[dict[str, Any]], file_meta: dict[str, dict[str, Any]]
+) -> AsyncIterator[str]:
     """Comparison route: decompose into 2-3 sub-questions, run hybrid
     retrieval on each independently, merge+dedupe by chunk_id, then
     generate over the unified context -- same tail as the factual route.
@@ -410,7 +600,14 @@ async def _handle_multi(req: QueryRequest, embedding_files: list[dict[str, Any]]
 
     yield _sse_event("status", "מחפש מידע רלוונטי בכל המסמכים...")
     for sub_q in sub_questions:
-        _merge(retrieve(conversation_id=req.conversation_id, query=sub_q, top_k=settings.TOP_K_RERANK))
+        _merge(
+            retrieve(
+                conversation_id=req.conversation_id,
+                query=sub_q,
+                top_k=settings.TOP_K_RERANK,
+                repository_ids=req.repository_ids,
+            )
+        )
 
     judge: dict[str, Any] | None = None
     if req.thinking_level == "deep" and embedding_files:
@@ -430,6 +627,7 @@ async def _handle_multi(req: QueryRequest, embedding_files: list[dict[str, Any]]
                         query=req.question,
                         top_k=settings.TOP_K_RERANK,
                         file_id=str(file_id),
+                        repository_ids=req.repository_ids,
                     )
                 )
 
@@ -439,14 +637,19 @@ async def _handle_multi(req: QueryRequest, embedding_files: list[dict[str, Any]]
     yield _sse_event("reasoning", json.dumps(reasoning, ensure_ascii=False))
 
     async for event in _stream_chunks_and_generate(
-        req.question, merged_chunks, req.history, req.thinking_level, system_prompt=req.system_prompt
+        req.question,
+        merged_chunks,
+        req.history,
+        req.thinking_level,
+        system_prompt=req.system_prompt,
+        file_meta=file_meta,
     ):
         yield event
 
 
 async def _query_event_stream(req: QueryRequest) -> AsyncIterator[str]:
     try:
-        structured_files, embedding_files = _get_file_counts(req.conversation_id)
+        structured_files, embedding_files = _get_file_counts(req.conversation_id, req.repository_ids)
         category = classify_query(
             req.question,
             structured_file_count=len(structured_files),
@@ -457,13 +660,15 @@ async def _query_event_stream(req: QueryRequest) -> AsyncIterator[str]:
         if category == "general":
             handler = _handle_general(req)
         elif category == "structured" and structured_files:
-            handler = _handle_structured(req, structured_files[0])
+            handler = _handle_structured(req, _select_structured_target(req.question, structured_files))
         elif category == "summarize":
             handler = _handle_summarize(req, embedding_files, structured_files)
         elif category == "multi":
-            handler = _handle_multi(req, embedding_files)
+            file_meta = _build_file_meta_map(structured_files, embedding_files)
+            handler = _handle_multi(req, embedding_files, file_meta)
         else:
-            handler = _handle_factual(req)
+            file_meta = _build_file_meta_map(structured_files, embedding_files)
+            handler = _handle_factual(req, file_meta)
 
         async for event in handler:
             yield event

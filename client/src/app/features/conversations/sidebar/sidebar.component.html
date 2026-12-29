@@ -8,6 +8,8 @@
     {{ isCreating() ? 'יוצר שיחה...' : '+ שיחה חדשה' }}
   </button>
 
+  <a routerLink="/repositories" class="repositories-link">📚 מאגרי ידע</a>
+
   @if (errorMessage()) {
     <div class="sidebar-error">{{ errorMessage() }}</div>
   }

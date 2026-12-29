@@ -69,6 +69,13 @@ class Chunk:
     text: str
     source_ref: str  # e.g. "עמוד 12"
     chunk_index: int
+    # The larger unit this chunk was cut from (the whole page's text for
+    # PDFs, the whole section's body for DOCX) -- used for parent-document
+    # / "small-to-big" retrieval (CONTRACTS.md "Knowledge repositories" /
+    # M6b): embed+match on the small chunk, but expand to this for the
+    # generation prompt. None for chunks that already ARE their own largest
+    # unit (image captions, OCR output) -- no larger parent exists.
+    parent_text: str | None = None
 
 
 # An embedded image smaller than this in both dimensions is almost always a
@@ -323,7 +330,9 @@ def chunk_pages(pages_result: list[tuple[str, list[str]]]) -> list[Chunk]:
     for page_num, (text, captions) in enumerate(pages_result, start=1):
         if text and text.strip():
             for piece in _chunk_text(text):
-                chunks.append(Chunk(text=piece, source_ref=f"עמוד {page_num}", chunk_index=idx))
+                chunks.append(
+                    Chunk(text=piece, source_ref=f"עמוד {page_num}", chunk_index=idx, parent_text=text)
+                )
                 idx += 1
         for caption in captions:
             chunks.append(
@@ -418,7 +427,7 @@ def parse_docx(path: str) -> list[Chunk]:
             source_ref = f"פסקה {no_heading_counter}"
 
         for piece in _chunk_text(body):
-            chunks.append(Chunk(text=piece, source_ref=source_ref, chunk_index=idx))
+            chunks.append(Chunk(text=piece, source_ref=source_ref, chunk_index=idx, parent_text=body))
             idx += 1
 
     return chunks

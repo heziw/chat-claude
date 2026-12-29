@@ -35,6 +35,7 @@ export class RetrievalClient {
     thinkingLevel: 'fast' | 'standard' | 'deep' = 'standard',
     systemPrompt?: string | null,
     images?: string[],
+    repositoryIds?: string[],
   ): Promise<Readable> {
     const response = await this.http.post(
       '/query',
@@ -45,6 +46,7 @@ export class RetrievalClient {
         thinking_level: thinkingLevel,
         system_prompt: systemPrompt ?? undefined,
         images: images?.length ? images : undefined,
+        repository_ids: repositoryIds?.length ? repositoryIds : undefined,
       },
       {
         responseType: 'stream',

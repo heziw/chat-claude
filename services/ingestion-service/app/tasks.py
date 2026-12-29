@@ -18,10 +18,11 @@ from pathlib import Path
 import redis
 from celery import Celery
 
-from app import db, milvus_client
+from app import db, milvus_client, parent_text_db, post_steps, repositories_db
 from app.config import settings
+from app.context_enrichment import contextualize_chunk
 from app.embeddings import embed_texts
-from app.parsing import parse_file, parse_structured
+from app.parsing import Chunk, parse_file, parse_structured
 
 logger = logging.getLogger(__name__)
 
@@ -57,6 +58,24 @@ def remember_task_file(task_id: str, file_id: str) -> None:
 
 def lookup_file_id_for_task(task_id: str) -> str | None:
     return _redis_client.get(f"{_TASK_FILE_KEY_PREFIX}{task_id}")
+
+
+def _build_parent_text_rows(
+    chunks: list[Chunk], chunk_ids: list[str], owner_kind: str, owner_id: str
+) -> list[dict]:
+    """Rows for parent_text_db.write_parent_texts: one per chunk whose
+    parent_text (the whole page/section it was cut from -- see
+    app/parsing.py's Chunk) is actually bigger than the chunk's own text.
+    Skips chunks with no parent_text (captions/OCR output) and chunks where
+    the page/section was small enough that parent_text == text (storing an
+    identical copy would be pure overhead for M6b's parent-document
+    retrieval -- nothing to expand to).
+    """
+    return [
+        {"chunk_id": cid, "parent_text": c.parent_text, "owner_kind": owner_kind, "owner_id": owner_id}
+        for c, cid in zip(chunks, chunk_ids)
+        if c.parent_text and c.parent_text != c.text
+    ]
 
 
 def _sanitize_for_filename(name: str) -> str:
@@ -110,6 +129,156 @@ def _write_structured_side_store(
         encoding="utf-8",
     )
     return str(meta_path)
+
+
+def _write_repository_structured_side_store(
+    repository_id: str, file_id: str, sheets: dict
+) -> str:
+    """Repository-owned counterpart of _write_structured_side_store: same
+    single-sheet-vs-multi-sheet shape, but under
+    NFS_ROOT_PATH/repositories/<repository_id>/structured/ instead of
+    NFS_ROOT_PATH/<conversation_id>/structured/.
+    """
+    structured_dir = Path(settings.NFS_ROOT_PATH) / "repositories" / repository_id / "structured"
+    structured_dir.mkdir(parents=True, exist_ok=True)
+
+    sheet_names = list(sheets.keys())
+
+    if len(sheet_names) == 1:
+        only_name = sheet_names[0]
+        out_path = structured_dir / f"{file_id}.parquet"
+        sheets[only_name].to_parquet(out_path, index=False)
+        return str(out_path)
+
+    files_by_sheet = {}
+    for sheet_name, df in sheets.items():
+        safe_name = _sanitize_for_filename(sheet_name)
+        out_path = structured_dir / f"{file_id}__{safe_name}.parquet"
+        df.to_parquet(out_path, index=False)
+        files_by_sheet[sheet_name] = str(out_path)
+
+    meta_path = structured_dir / f"{file_id}.meta.json"
+    import json
+
+    meta_path.write_text(
+        json.dumps({"file_id": file_id, "sheets": sheet_names, "files": files_by_sheet}, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    return str(meta_path)
+
+
+@celery_app.task(name="ingestion.process_repository_file", bind=True)
+def process_repository_file_task(self, file_id: str, nfs_path: str, repository_id: str, file_type: str):
+    """Repository-owned counterpart of process_file_task. Same file_type
+    dispatch and the same parse_file/parse_structured/embed_texts reuse, but
+    persists through repositories_db (not db) and, for the embedding
+    pipeline, writes into the repository's repo_<id> Milvus partition with
+    conversation_id="" (see CONTRACTS.md's "Knowledge repositories"
+    section).
+    """
+    file_type_norm = (file_type or "").lower().lstrip(".")
+
+    if file_type_norm in STRUCTURED_FILE_TYPES:
+        return _process_repository_structured_file(self, file_id, nfs_path, repository_id, file_type_norm)
+    return _process_repository_embedding_file(self, file_id, nfs_path, repository_id, file_type_norm)
+
+
+def _process_repository_embedding_file(self, file_id: str, nfs_path: str, repository_id: str, file_type: str):
+    """Repository-owned counterpart of _process_embedding_file."""
+    try:
+        repositories_db.update_index_status(file_id, "parsing")
+        chunks = parse_file(file_type, nfs_path)
+
+        if not chunks:
+            logger.warning(
+                "No extractable text/chunks for file_id=%s (nfs_path=%s, "
+                "file_type=%s); marking ready with zero chunks",
+                file_id,
+                nfs_path,
+                file_type,
+            )
+            repositories_db.update_index_status(file_id, "ready", milvus_partition=None)
+            return {"file_id": file_id, "status": "ready", "chunks": 0}
+
+        repositories_db.update_index_status(file_id, "chunking")
+        texts = [c.text for c in chunks]
+
+        repositories_db.update_index_status(file_id, "embedding")
+        # Contextual retrieval (M6a): embed a version of each chunk with a
+        # short LLM-generated context sentence prepended, so the embedding
+        # vector captures surrounding context the bare chunk text alone
+        # wouldn't. Repository-only (not the conversation pipeline below) --
+        # it's a one-time cost worth paying for curated/bulk-ingested
+        # repositories, not for ad-hoc conversation uploads where the user
+        # is actively waiting on the upload to finish. `texts` (stored,
+        # used for citations/prompt context) stays the original.
+        rf = repositories_db.get_repository_file(file_id)
+        document_title = (rf or {}).get("original_name") or file_id
+        embed_texts_input = [
+            contextualize_chunk(c.text, document_title, c.parent_text) for c in chunks
+        ]
+        vectors = embed_texts(embed_texts_input, is_query=False)
+
+        chunk_ids = [f"{file_id}_{c.chunk_index}" for c in chunks]
+        source_refs = [c.source_ref for c in chunks]
+
+        repositories_db.update_index_status(file_id, "indexing")
+        partition_name = milvus_client.insert_chunks(
+            conversation_id="",
+            file_id=file_id,
+            file_type=file_type,
+            chunk_ids=chunk_ids,
+            source_refs=source_refs,
+            texts=texts,
+            dense_vectors=vectors,
+            partition_name=milvus_client.partition_name_for_repository(repository_id),
+        )
+        parent_text_db.write_parent_texts(
+            _build_parent_text_rows(chunks, chunk_ids, owner_kind="repository", owner_id=repository_id)
+        )
+
+        repositories_db.update_index_status(file_id, "ready", milvus_partition=partition_name)
+        return {"file_id": file_id, "status": "ready", "chunks": len(chunks)}
+
+    except Exception as exc:
+        logger.exception("process_repository_file_task (embedding) failed for file_id=%s", file_id)
+        try:
+            repositories_db.update_index_status(file_id, "failed", error_message=str(exc))
+        except Exception:
+            logger.exception("Failed to persist failure status for file_id=%s", file_id)
+        raise
+
+
+def _process_repository_structured_file(self, file_id: str, nfs_path: str, repository_id: str, file_type: str):
+    """Repository-owned counterpart of _process_structured_file."""
+    try:
+        repositories_db.update_index_status(file_id, "parsing")
+        sheets = parse_structured(file_type, nfs_path)
+
+        if not sheets:
+            logger.warning(
+                "No sheets/tables parsed for file_id=%s (nfs_path=%s, "
+                "file_type=%s); marking ready with zero sheets",
+                file_id,
+                nfs_path,
+                file_type,
+            )
+            repositories_db.update_index_status(file_id, "ready", structured_store_ref=None)
+            return {"file_id": file_id, "status": "ready", "sheets": 0}
+
+        repositories_db.update_index_status(file_id, "writing")
+        store_ref = _write_repository_structured_side_store(repository_id, file_id, sheets)
+
+        repositories_db.update_index_status(file_id, "ready", structured_store_ref=store_ref)
+        return {"file_id": file_id, "status": "ready", "sheets": len(sheets), "structured_store_ref": store_ref}
+
+    except Exception as exc:
+        logger.exception("process_repository_file_task (structured) failed for file_id=%s", file_id)
+        try:
+            repositories_db.update_index_status(file_id, "failed", error_message=str(exc))
+        except Exception:
+            logger.exception("Failed to persist failure status for file_id=%s", file_id)
+        raise
 
 
 @celery_app.task(name="ingestion.process_file", bind=True)
@@ -176,6 +345,9 @@ def _process_embedding_file(self, file_id: str, nfs_path: str, conversation_id: 
             texts=texts,
             dense_vectors=vectors,
         )
+        parent_text_db.write_parent_texts(
+            _build_parent_text_rows(chunks, chunk_ids, owner_kind="conversation", owner_id=conversation_id)
+        )
 
         db.update_index_status(file_id, "ready", milvus_partition=partition_name)
         return {"file_id": file_id, "status": "ready", "chunks": len(chunks)}
@@ -223,3 +395,34 @@ def _process_structured_file(self, file_id: str, nfs_path: str, conversation_id:
         except Exception:
             logger.exception("Failed to persist failure status for file_id=%s", file_id)
         raise
+
+
+# ---------------------------------------------------------------------------
+# Post-ingest pipeline steps (M7) -- Celery task wrappers around
+# app/post_steps.py's pure step logic, so each step can be a link in a
+# Celery chain() after process_repository_file_task (see app/main.py's
+# ingest_repository). A chain task receives the previous task's return
+# value as its first positional argument and (by convention here) passes
+# it through unchanged, so the chain's final result is always
+# process_repository_file_task's own result dict regardless of which
+# post_steps ran.
+# ---------------------------------------------------------------------------
+
+
+@celery_app.task(name="ingestion.post_step.summarize")
+def summarize_post_step_task(main_result: dict | None) -> dict | None:
+    return post_steps.run_summarize_step(main_result)
+
+
+@celery_app.task(name="ingestion.post_step.translate")
+def translate_post_step_task(main_result: dict | None) -> dict | None:
+    return post_steps.run_translate_step(main_result)
+
+
+# Named registry (CONTRACTS.md "Knowledge repositories" -- pipeline_config's
+# "post_steps" list of names maps into this, driving which Celery tasks get
+# chained after ingestion -- see app/main.py).
+POST_STEP_TASKS = {
+    "summarize": summarize_post_step_task,
+    "translate": translate_post_step_task,
+}

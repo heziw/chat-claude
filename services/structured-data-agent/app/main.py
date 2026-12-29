@@ -37,13 +37,15 @@ from fastapi import HTTPException
 from fastapi_offline import FastAPIOffline
 from pydantic import BaseModel
 
-from app import db
+from app import repositories_db
 from app.config import settings
 from app.data_store import (
     StructuredDataNotFoundError,
     describe_schema_text,
     load_dataframes,
     schema_for_dataframes,
+    structured_dir_for_conversation,
+    structured_dir_for_repository,
 )
 from app.llm import generate_plan, judge_result, regenerate_step
 from app.sandbox import SandboxSession, SandboxTimeoutError
@@ -66,14 +68,20 @@ class StructuredQueryRequest(BaseModel):
 
 
 def _load_dfs_for_file(file_id: str) -> dict[str, pd.DataFrame]:
-    fm = db.get_file_metadata(file_id)
+    fm = repositories_db.resolve_file(file_id)
     if fm is None:
-        raise HTTPException(status_code=404, detail=f"file_id {file_id} not found in file_metadata")
+        raise HTTPException(status_code=404, detail=f"file_id {file_id} not found in file_metadata or repository_files")
+
+    if fm["owner_kind"] == "conversation":
+        structured_dir = structured_dir_for_conversation(fm["conversation_id"])
+    else:
+        structured_dir = structured_dir_for_repository(fm["repository_id"])
+
     try:
         return load_dataframes(
             file_id=file_id,
             structured_store_ref=fm.get("structured_store_ref"),
-            conversation_id=fm["conversation_id"],
+            structured_dir=structured_dir,
         )
     except StructuredDataNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc

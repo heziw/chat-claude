@@ -51,6 +51,16 @@ export class ConversationsService {
     );
   }
 
+  /** M8 "view original document": fetches the raw file as a Blob (the auth
+   *  interceptor attaches the Authorization header automatically) -- a
+   *  plain `<a href>` can't carry that header, and a JWT-in-query-param
+   *  would leak the token into browser history/server logs. */
+  downloadFile(conversationId: string, fileId: string): Observable<Blob> {
+    return this.http.get(`${this.baseUrl}/${conversationId}/files/${fileId}/download`, {
+      responseType: 'blob'
+    });
+  }
+
   /** `systemPrompt: null` clears the conversation's custom instruction back
    *  to "none" -- see shared/CONTRACTS.md "system_prompt". */
   updateSystemPrompt(conversationId: string, systemPrompt: string | null): Observable<Conversation> {

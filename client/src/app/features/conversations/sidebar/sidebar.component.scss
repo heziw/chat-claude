@@ -45,6 +45,20 @@
   }
 }
 
+.repositories-link {
+  text-align: center;
+  padding: 0.5rem;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  color: var(--color-text);
+  text-decoration: none;
+  font-size: 0.85rem;
+
+  &:hover {
+    background: var(--color-bg);
+  }
+}
+
 .sidebar-error {
   color: var(--color-danger);
   font-size: 0.8rem;

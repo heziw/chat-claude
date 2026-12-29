@@ -6,6 +6,15 @@ export interface Citation {
   source_ref: string; // e.g. "עמוד 12" / "שורה 45" / "תא B7"
   snippet?: string;
   file_id?: string;
+  /** M8 "view original document": the file's original filename, the page
+   *  number parsed from source_ref (null if not a page-based citation --
+   *  DOCX sections, structured/summarize's synthetic refs), and which
+   *  repository (if any) owns the file -- present means the client calls
+   *  /repositories/:repoId/files/:fileId/download instead of the
+   *  conversation-scoped download endpoint. */
+  original_name?: string | null;
+  page?: number | null;
+  repository_id?: string | null;
 }
 
 /** Judge verdict shape, shared by all three routes that run one (see

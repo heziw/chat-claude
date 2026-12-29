@@ -7,6 +7,7 @@ import { ServiceClientsModule } from './common/http/service-clients.module';
 import { ConversationsModule } from './conversations/conversations.module';
 import { FilesModule } from './files/files.module';
 import { QueryModule } from './query/query.module';
+import { RepositoriesModule } from './repositories/repositories.module';
 
 @Module({
   imports: [
@@ -22,6 +23,7 @@ import { QueryModule } from './query/query.module';
     ConversationsModule,
     FilesModule,
     QueryModule,
+    RepositoriesModule,
   ],
   controllers: [AppController],
 })

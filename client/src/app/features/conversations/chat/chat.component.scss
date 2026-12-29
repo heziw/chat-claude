@@ -21,12 +21,81 @@
   }
 }
 
+.header-actions {
+  display: flex;
+  gap: 0.5rem;
+}
+
 .settings-toggle {
   border: 1px solid var(--color-border);
   background: var(--color-bg);
   border-radius: var(--radius-md);
   padding: 0.3rem 0.55rem;
   font-size: 0.95rem;
+}
+
+.repo-panel {
+  .repo-error {
+    color: var(--color-danger);
+    font-size: 0.8rem;
+  }
+
+  .repo-link-row {
+    display: flex;
+    gap: 0.5rem;
+
+    select {
+      flex: 1;
+      border: 1px solid var(--color-border);
+      border-radius: var(--radius-md);
+      padding: 0.4rem 0.6rem;
+      font-size: 0.85rem;
+    }
+
+    button {
+      border: none;
+      border-radius: var(--radius-md);
+      background: var(--color-primary);
+      color: #fff;
+      font-weight: 600;
+      padding: 0.4rem 0.9rem;
+      font-size: 0.82rem;
+
+      &:disabled {
+        opacity: 0.6;
+      }
+    }
+  }
+
+  .repo-empty {
+    font-size: 0.8rem;
+    color: var(--color-text-muted);
+  }
+
+  .repo-linked-list {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 0.3rem;
+
+    li {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 0.85rem;
+    }
+
+    button.secondary {
+      background: transparent;
+      color: var(--color-text-muted);
+      border: 1px solid var(--color-border);
+      border-radius: var(--radius-md);
+      padding: 0.25rem 0.6rem;
+      font-size: 0.75rem;
+    }
+  }
 }
 
 .settings-panel {
@@ -309,6 +378,30 @@
   font-size: 0.8rem;
   color: var(--color-text-muted);
   margin-top: 0.25rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+}
+
+.view-source-link {
+  align-self: flex-start;
+  border: 1px solid var(--color-primary);
+  background: transparent;
+  color: var(--color-primary);
+  border-radius: var(--radius-md);
+  padding: 0.25rem 0.6rem;
+  font-size: 0.75rem;
+
+  &:hover {
+    background: var(--color-primary);
+    color: #fff;
+  }
+}
+
+.source-view-error {
+  padding: 0.5rem 1.25rem;
+  color: var(--color-danger);
+  font-size: 0.8rem;
 }
 
 .uploads {
